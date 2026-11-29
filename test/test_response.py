@@ -228,12 +228,15 @@ class TestResponse:
         assert r.data == b"foo"
 
     @pytest.mark.parametrize("read_args", ((), (None,), (-1,)))
+    @pytest.mark.parametrize("compress", (False, True))
     def test_cache_content_with_explicit_read_call(
-        self, read_args: tuple[typing.Any, ...]
+        self, read_args: tuple[typing.Any, ...], compress: bool
     ) -> None:
-        fp = BytesIO(b"foo")
-        r = HTTPResponse(fp, preload_content=False)
+        fp = BytesIO(zlib.compress(b"foo") if compress else b"foo")
+        headers = {"content-encoding": "deflate"} if compress else None
+        r = HTTPResponse(fp, headers=headers, preload_content=False)
         assert r.read(*read_args, cache_content=True) == b"foo"  # type: ignore[misc]
+        assert r.read(*read_args, cache_content=True) == b""  # type: ignore[misc]
         assert r._body == b"foo"
         assert r.data == b"foo"
 
@@ -407,7 +410,7 @@ class TestResponse:
 
         assert r.data == b"foo"
 
-    def test_decode_deflate_case_insensitve(self) -> None:
+    def test_decode_deflate_case_insensitive(self) -> None:
         data = zlib.compress(b"foo")
 
         fp = BytesIO(data)
@@ -469,6 +472,20 @@ class TestResponse:
         r = HTTPResponse(fp, headers={"content-encoding": "gzip"})
 
         assert r.data == b"foofoofoo"
+
+    @pytest.mark.parametrize("read_method", ("read", "read1"))
+    def test_decode_gzip_multi_member_with_max_length(self, read_method: str) -> None:
+        data = gzip.compress(b"x" * 1024) + gzip.compress(b"y" * 1024)
+
+        fp = BytesIO(data)
+        r = HTTPResponse(
+            fp, headers={"content-encoding": "gzip"}, preload_content=False
+        )
+        read = getattr(r, read_method)
+
+        assert read(1024) == b"x" * 1024
+        assert read(1024) == b"y" * 1024
+        assert read() == b""
 
     def test_decode_gzip_error(self) -> None:
         fp = BytesIO(b"foo")
@@ -693,6 +710,32 @@ class TestResponse:
         # read/decode, expecting DecodeError
         with pytest.raises(DecodeError):
             r.read(decode_content=True)
+
+    @onlyZstd()
+    @pytest.mark.parametrize("data", decode_param_set)
+    def test_decode_zstd_incomplete_read_with_amt(self, data: bytes) -> None:
+        data = zstd_compress(data)
+        fp = BytesIO(data[:-1])
+
+        r = HTTPResponse(
+            fp, headers={"content-encoding": "zstd"}, preload_content=False
+        )
+
+        # a truncated body must raise, not look like a clean EOF
+        with pytest.raises(DecodeError):
+            while r.read(64):
+                pass
+
+    @onlyZstd()
+    def test_decode_zstd_empty_body_read_with_amt(self) -> None:
+        # A decoder that never got data has nothing to flush: this is an
+        # empty body, not a truncated one.
+        r = HTTPResponse(
+            BytesIO(b""), headers={"content-encoding": "zstd"}, preload_content=False
+        )
+
+        assert r.read(64) == b""
+        assert r.read(64) == b""
 
     @onlyZstd()
     @pytest.mark.parametrize("data", decode_param_set)
@@ -1040,6 +1083,22 @@ class TestResponse:
         assert r.read(9 * 37) == b"foobarbaz" * 37
         assert r.read() == b""
 
+    def test_read_multi_decoding_raw_deflate_gzip_in_small_reads(self) -> None:
+        # EOF can be found while filling the buffer. The decoder must be
+        # flushed there too, or read() returns b"" before the body is done.
+        msg = b"abc" * 10
+        compress = zlib.compressobj(6, zlib.DEFLATED, 16 + zlib.MAX_WBITS)
+        data = compress.compress(deflate2_compress(msg))
+        data += compress.flush()
+
+        resp = HTTPResponse(
+            BytesIO(data),
+            headers={"content-encoding": "deflate, gzip"},
+            preload_content=False,
+        )
+
+        assert b"".join(iter(lambda: resp.read(1), b"")) == msg
+
     def test_read_multi_decoding_too_many_links(self) -> None:
         fp = BytesIO(b"foo")
         with pytest.raises(
@@ -1360,16 +1419,26 @@ class TestResponse:
         with pytest.raises(ValueError, match="I/O operation on closed file.?"):
             next(reader)
 
-    def test_read_with_illegal_mix_decode_toggle(self) -> None:
-        data = zlib.compress(b"foo")
+    @pytest.mark.parametrize("amt", [None, 1, -1])
+    @pytest.mark.parametrize(
+        "encoding,compress", [("gzip", gzip.compress), ("deflate", zlib.compress)]
+    )
+    def test_read_with_illegal_mix_decode_toggle(
+        self,
+        amt: int | None,
+        encoding: str,
+        compress: typing.Callable[[bytes], bytes],
+    ) -> None:
+        data = compress(b"foo")
 
         fp = BytesIO(data)
 
         resp = HTTPResponse(
-            fp, headers={"content-encoding": "deflate"}, preload_content=False
+            fp, headers={"content-encoding": encoding}, preload_content=False
         )
 
         assert resp.read(1) == b"f"
+        position = fp.tell()
 
         with pytest.raises(
             RuntimeError,
@@ -1378,16 +1447,44 @@ class TestResponse:
                 r"read\(decode_content=True\) was called"
             ),
         ):
+            resp.read(amt, decode_content=False)
+
+        assert fp.tell() == position
+        assert resp.read() == b"oo"
+
+    @pytest.mark.parametrize(
+        "encoding,compress", [("gzip", gzip.compress), ("deflate", zlib.compress)]
+    )
+    def test_read_zero_with_decode_disabled_after_decoded_read(
+        self, encoding: str, compress: typing.Callable[[bytes], bytes]
+    ) -> None:
+        fp = BytesIO(compress(b"foo"))
+        resp = HTTPResponse(
+            fp, headers={"content-encoding": encoding}, preload_content=False
+        )
+        assert resp.read(1) == b"f"
+        position = fp.tell()
+
+        assert resp.read(0, decode_content=False) == b""
+        assert fp.tell() == position
+        assert resp.read() == b"oo"
+
+    def test_read_with_illegal_mix_decode_toggle_and_buffered_data(self) -> None:
+        fp = BytesIO(zlib.compress(b"foobarbaz"))
+        resp = HTTPResponse(
+            fp, headers={"content-encoding": "deflate"}, preload_content=False
+        )
+        assert resp.read(3) == b"foo"
+        decoded = resp._decode(
+            resp._raw_read(), decode_content=True, flush_decoder=False, max_length=3
+        )
+        assert decoded == b"bar"
+        resp._decoded_buffer.put(decoded)
+
+        with pytest.raises(RuntimeError, match="decode_content=False"):
             resp.read(1, decode_content=False)
 
-        with pytest.raises(
-            RuntimeError,
-            match=(
-                r"Calling read\(decode_content=False\) is not supported after "
-                r"read\(decode_content=True\) was called"
-            ),
-        ):
-            resp.read(decode_content=False)
+        assert resp.read() == b"barbaz"
 
     def test_read1_with_illegal_mix_decode_toggle(self) -> None:
         data = zlib.compress(b"foo")
@@ -1417,6 +1514,23 @@ class TestResponse:
             ),
         ):
             resp.read1(decode_content=False)
+
+    def test_read_chunked_with_illegal_mix_decode_toggle(self) -> None:
+        fp = MockChunkedEncodingResponse([zlib.compress(b"foo")])
+        raw = httplib.HTTPResponse(MockSock)  # type: ignore[arg-type]
+        raw.fp = fp  # type: ignore[assignment]
+        resp = HTTPResponse(
+            raw,
+            headers={"transfer-encoding": "chunked", "content-encoding": "deflate"},
+            preload_content=False,
+        )
+        decoded = resp.read_chunked(1, decode_content=True)
+        assert next(decoded) == b"f"
+
+        with pytest.raises(RuntimeError, match="decode_content=False"):
+            next(resp.read_chunked(1, decode_content=False))
+
+        decoded.close()
 
     def test_read_with_mix_decode_toggle(self) -> None:
         data = zlib.compress(b"foo")
@@ -1596,6 +1710,31 @@ class TestResponse:
         assert next(stream) == b"o"
         with pytest.raises(StopIteration):
             next(stream)
+
+    @pytest.mark.parametrize("read_method", ("read", "stream", "read_then_read_all"))
+    def test_deflate2_decodes_whole_body_in_small_reads(self, read_method: str) -> None:
+        # Raw deflate has no trailer, so zlib can still hold output after the
+        # input is used up. It must be flushed at EOF, not dropped.
+        msg = b"abc" * 2000
+        data = deflate2_compress(msg)
+        fp = httplib.HTTPResponse(MockSock)  # type: ignore[arg-type]
+        fp.fp = BytesIO(data)  # type: ignore[assignment]
+        fp.chunked = False
+        fp.length = len(data)
+        resp = HTTPResponse(
+            fp,
+            headers={"content-encoding": "deflate", "content-length": str(len(data))},
+            preload_content=False,
+        )
+
+        if read_method == "read":
+            parts = iter(lambda: resp.read(64), b"")
+        elif read_method == "read_then_read_all":
+            parts = iter([resp.read(5952), resp.read()])
+        else:
+            parts = resp.stream(64)
+
+        assert b"".join(parts) == msg
 
     def test_empty_stream(self) -> None:
         fp = BytesIO(b"")
