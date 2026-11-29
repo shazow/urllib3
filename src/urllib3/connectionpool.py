@@ -706,6 +706,8 @@ class HTTPConnectionPool(ConnectionPool, RequestMethods):
             parsed_url = parse_url(url)
             destination_scheme = parsed_url.scheme
             url = to_str(parsed_url._replace(fragment=None).url)
+            if self.proxy is not None:
+                url = original_url.partition("#")[0]
 
         if headers is None:
             headers = self.headers
