@@ -933,7 +933,7 @@ class TestUtil:
         with pytest.raises(
             UnrewindableBodyError, match="cannot be rewound for redirect/retry"
         ):
-            rewind_body(body, _NOTREWINDABLE)
+            rewind_body(body, _NOTREWINDABLE)  # type: ignore[arg-type]
 
     def test_set_file_position_one_shot_body(self) -> None:
         # One-shot iterators are consumed when sent and cannot be rewound,

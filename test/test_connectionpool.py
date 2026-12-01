@@ -770,7 +770,7 @@ class TestConnectionPool:
                     pool.urlopen(
                         "POST",
                         "/",
-                        body=body,  # type: ignore[arg-type]
+                        body=body,
                         retries=Retry(total=2, allowed_methods=["POST"]),
                         body_pos=None,
                     )
@@ -800,7 +800,7 @@ class TestConnectionPool:
                 response = pool.urlopen(
                     "PUT",
                     "/",
-                    body=body,  # type: ignore[arg-type]
+                    body=body,
                     retries=Retry(connect=1),
                 )
         assert response.status == 200
