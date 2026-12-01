@@ -1326,6 +1326,32 @@ class TestResponse:
             if expected_count == 0:
                 break
 
+    @pytest.mark.parametrize("typecode", ("H", "I", "d"))
+    @pytest.mark.parametrize("compressed", (False, True))
+    def test_readinto_with_offset_typed_memoryview(
+        self, typecode: str, compressed: bool
+    ) -> None:
+        data = bytes(range(1, 32))
+        headers = {"content-encoding": "gzip"} if compressed else {}
+        body = gzip.compress(data) if compressed else data
+        resp = HTTPResponse(BytesIO(body), headers=headers, preload_content=False)
+        reference = BytesIO(data)
+
+        expected_storage = array(typecode, [0] * 4)
+        actual_storage = array(typecode, [0] * 4)
+        expected_buffer = memoryview(expected_storage)[1:3]
+        actual_buffer = memoryview(actual_storage)[1:3]
+
+        while True:
+            expected_count = reference.readinto(expected_buffer)
+            assert resp.readinto(actual_buffer) == expected_count
+            assert actual_storage.tobytes() == expected_storage.tobytes()
+            if expected_count == 0:
+                break
+
+        assert resp.readinto(actual_buffer) == 0
+        assert actual_storage.tobytes() == expected_storage.tobytes()
+
     @pytest.mark.parametrize("readonly", (False, True))
     def test_readinto_rejects_invalid_buffer_before_reading(
         self, readonly: bool
