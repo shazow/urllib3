@@ -3,4 +3,5 @@ empty body when a request with a one-shot iterator body (for example a
 generator) or a stream without position tracking has to be retried or
 redirected. ``PoolManager`` now also carries the recorded body position
 across pools when following a redirect, so seekable bodies are replayed
-instead of being resent from the end of the stream.
+instead of being resent from the end of the stream. A connect failure
+still retries normally, because the body has not been sent yet.
